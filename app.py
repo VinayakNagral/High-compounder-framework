@@ -1,10 +1,17 @@
 """
-High Compounder Framework v2.8
+High Compounder Framework v2.8.1
 Author: Vinayak Nagral
 
 Streamlit screener for non-financial Indian listed companies. Yahoo Finance data is an
 unofficial, best-effort source; verify every investment-critical number against exchange
 filings and company annual reports before any institutional use.
+
+v2.8.1 changes vs v2.8:
+- CAGR now requires latest reported year to be positive (prevents hiding recent losses)
+- EPS field selection requires latest period value (prevents stale data selection)
+- Cash conversion trend works on 4Y Yahoo data (recent 3Y vs preceding 1Y with noisy suffix)
+- FCF yield near-zero (±0.5%) flagged as warn instead of pass
+- Shortlist shows CFO/EBITDA columns alongside CFO/PAT
 
 v2.8 changes vs v2.7:
 - Fixed strict CAGR calculation (was returning N/A for most companies)
@@ -34,13 +41,13 @@ import yfinance as yf
 # CONFIGURATION
 # ============================================================
 st.set_page_config(
-    page_title="High Compounder Framework v2.8",
+    page_title="High Compounder Framework v2.8.1",
     page_icon="📊",
     layout="wide",
     initial_sidebar_state="expanded",
 )
 
-VERSION = "2.8"
+VERSION = "2.8.1"
 AUTHOR = "Vinayak Nagral"
 NAVY = "#1B2A4A"
 
@@ -427,6 +434,7 @@ def eps_getter(df):
         return None
     return lambda f, c: safe_get(f, field, c)
 
+
 # ============================================================
 # DATA FETCHING
 # ============================================================
@@ -730,6 +738,7 @@ def annual_cagr(frame, getter, min_years=2.5):
         note += " (WARNING: >200% growth, likely low-base distortion; verify manually)"
 
     return (round(growth, 1), f"{fy_label(start_dt)}-{fy_label(end_dt)}", note)
+
 
 def quarterly_ttm_growth(qfin, getter):
     """TTM YoY proxy using eight complete, consecutive quarterly observations."""
@@ -1936,7 +1945,8 @@ def gen_layers(r):
         L.append(("PEG valuation", st_p, f"PEG {peg:.2f} - {v['peg_note']}"))
     else:
         L.append(("PEG valuation", "fail" if v.get("eps_negative") else "warn", v.get("peg_note", "N/A")))
-        fcf = v.get("fcf_yield")
+
+    fcf = v.get("fcf_yield")
     if valid(fcf):
         # Near-zero (±0.5%) is effectively "no FCF cushion" - flag as warn, not pass
         if fcf > 3:
@@ -2597,20 +2607,21 @@ elif page == "Auto Top 10":
             st.info(f"Suggested weights total {selected['portfolio_weight'].sum():.1f}%; "
                     f"cash {100 - selected['portfolio_weight'].sum():.1f}%.")
 
-            st.markdown("### Ranked shortlist")
-            show = ["ticker", "name", "sector", "tier", "portfolio_size_band", "portfolio_weight",
-                    "allocation_adjustment", "composite", "coverage", "forensic",
-                    "pe", "peg", "roe", "roce", "de", "sales_cagr", "pat_cagr", "eps_growth",
-                    "cfo_pat_3y", "cfo_ebitda_3y", "cfo_pat_long_window", "cfo_ebitda_long_window",
-                    "cash_conversion_trend",
-                    "moat_pct", "momentum", "fcf_yield", "int_cov", "promoter_pct", "pledge_pct", "return_1y"]
-            st.dataframe(selected[show].round(2), hide_index=True, use_container_width=True)
-    
-            export = selected[show + ["cfo_pat_5y", "cfo_ebitda_5y", "cfo_pat_prior2y",
-                                      "accrual_pct", "net_debt_cr", "reason"]]
-            st.download_button("Download shortlist (CSV)", export.to_csv(index=False),
-                               file_name=f"high_compounder_v{VERSION}_top{len(selected)}_{datetime.now():%d%b%Y}.csv",
-                               mime="text/csv")
+        st.markdown("### Ranked shortlist")
+        show = ["ticker", "name", "sector", "tier", "portfolio_size_band", "portfolio_weight",
+                "allocation_adjustment", "composite", "coverage", "forensic",
+                "pe", "peg", "roe", "roce", "de", "sales_cagr", "pat_cagr", "eps_growth",
+                "cfo_pat_3y", "cfo_ebitda_3y", "cfo_pat_long_window", "cfo_ebitda_long_window",
+                "cash_conversion_trend",
+                "moat_pct", "momentum", "fcf_yield", "int_cov", "promoter_pct", "pledge_pct", "return_1y"]
+        st.dataframe(selected[show].round(2), hide_index=True, use_container_width=True)
+
+        export = selected[show + ["cfo_pat_5y", "cfo_ebitda_5y", "cfo_pat_prior2y",
+                                  "accrual_pct", "net_debt_cr", "reason"]]
+        st.download_button("Download shortlist (CSV)", export.to_csv(index=False),
+                           file_name=f"high_compounder_v{VERSION}_top{len(selected)}_{datetime.now():%d%b%Y}.csv",
+                           mime="text/csv")
+
         st.markdown("### Company details")
         icons = {"FULL": "🟢", "STANDARD": "🔵", "HALF": "🟡", "WATCH": "🔴"}
         for rank, (_, row) in enumerate(selected.iterrows(), start=1):
@@ -2659,14 +2670,13 @@ else:
 
 **12. Ranking and portfolio sizing.** PEG 25%, forensic 20%, earnings momentum 15%, CFO quality 15%, moat consistency 15%, ROE 10%. Each factor is scored 0-100; missing factors are excluded and at least 80% coverage is required. The Top 10 limits the portfolio to five FULL positions (excess FULL names keep their research tier but receive a STANDARD-sized allocation), and caps total exposure at 100%.
 
-**v2.8 fixes vs v2.7:**
-- CAGR calculation now uses the longest clean positive window instead of demanding every data point be perfect - fixes most "growth unavailable" rejections
-- 5Y CFO/PAT and trend windows gracefully handle 3-4 years of Yahoo data instead of showing N/A
-- EPS field selection restored to v2.4 tolerance (3+ valid obs, not every obs valid)
-- Moat proxy no longer requires strict date contiguity
-- FCF fallback to reported Free Cash Flow restored as last resort
-- 1Y return date tolerance loosened from 7 to 15 days
-- Sector cap removed
+**v2.8.1 fixes vs v2.8:**
+- CAGR requires latest reported year to be positive (prevents hiding recent losses with older positive history)
+- EPS field selection requires latest period value present (prevents stale data selection)
+- Cash conversion trend works on 4Y Yahoo data (recent 3Y vs preceding 1Y with noisy suffix)
+- FCF yield near-zero (±0.5%) flagged as warn instead of pass (ACUTAAS fix)
+- Shortlist shows CFO/EBITDA columns alongside CFO/PAT
+- >200% CAGR flagged as low-base distortion warning (EMMVEE fix)
 
 **Limitations.** Yahoo Finance access through yfinance is unofficial, can be rate-limited or changed, and data can be wrong, restated or missing. This app is not an institutional data terminal. Verify every key figure in exchange filings/annual reports. Thresholds are mostly absolute, not sector-relative; portfolio liquidity, volatility, correlation, drawdown and factor exposures are not modelled. No empirical backtest or live track record is supplied. Management quality, related-party transactions and sell decisions require separate analyst work.
     """)
