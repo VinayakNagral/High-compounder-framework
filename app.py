@@ -1,10 +1,17 @@
 """
-High Compounder Framework v2.8.2
+High Compounder Framework v2.8.3
 Author: Vinayak Nagral
 
 Streamlit screener for non-financial Indian listed companies. Yahoo Finance data is an
 unofficial, best-effort source; verify every investment-critical number against exchange
 filings and company annual reports before any institutional use.
+
+v2.8.3 changes vs v2.8.2:
+- EPS row detection now recognises common Yahoo/Morningstar EPS label variants
+- If explicit EPS rows are absent, derives EPS only from PAT and matching weighted-average shares
+- Uses the same EPS getter in annual growth and quarterly momentum calculations
+- Rejection audit now shows EPS/share rows, PEG reason and missing ranking components
+- No screening thresholds, scoring weights, ranking gates or allocation rules changed
 
 v2.8.2 changes vs v2.8.1:
 - Added compatibility for Yahoo Finance's November 2026 Morningstar statement-label migration
@@ -48,13 +55,13 @@ import yfinance as yf
 # CONFIGURATION
 # ============================================================
 st.set_page_config(
-    page_title="High Compounder Framework v2.8.2",
+    page_title="High Compounder Framework v2.8.3",
     page_icon="📊",
     layout="wide",
     initial_sidebar_state="expanded",
 )
 
-VERSION = "2.8.2"
+VERSION = "2.8.3"
 AUTHOR = "Vinayak Nagral"
 NAVY = "#1B2A4A"
 
@@ -440,40 +447,171 @@ def get_equity_shares(bs, info):
 # ============================================================
 # EPS HELPERS
 # ============================================================
-def choose_eps_field(df):
-    """Prefer diluted EPS; basic EPS only if diluted is unavailable.
-    Requires the LATEST reported period to have a valid value (prevents selecting
-    a field that only has old data, which would produce stale growth/momentum)."""
+EPS_DERIVED_DILUTED = "__DERIVED_DILUTED_EPS_FROM_PAT_AND_WAVG_SHARES__"
+EPS_DERIVED_BASIC = "__DERIVED_BASIC_EPS_FROM_PAT_AND_WAVG_SHARES__"
+
+DILUTED_SHARE_LABELS = [
+    "Diluted Average Shares", "Diluted Weighted Average Shares",
+    "Diluted Weighted Average Shares Outstanding", "Diluted Average Shares Outstanding",
+    "Diluted W. Average Shares Outstanding", "Weighted Average Diluted Shares",
+    "Weighted Average Shares Diluted", "Weighted Average Number Of Diluted Shares",
+    "Diluted Weighted Average Number Of Shares Outstanding",
+]
+BASIC_SHARE_LABELS = [
+    "Basic Average Shares", "Basic Weighted Average Shares",
+    "Basic Weighted Average Shares Outstanding", "Basic Average Shares Outstanding",
+    "Basic W. Average Shares Outstanding", "Weighted Average Basic Shares",
+    "Weighted Average Shares Basic", "Weighted Average Number Of Basic Shares",
+    "Basic Weighted Average Number Of Shares Outstanding",
+]
+
+
+def _find_eps_row(df, basis):
+    """Find an actual EPS row, including Morningstar/Yahoo naming variants."""
     if df is None or not isinstance(df, pd.DataFrame) or df.empty:
         return None
+    basis = str(basis).lower()
+    labels = list(df.index)
 
-    cols = dated_columns(df)  # newest first
+    # Exact/normalised aliases first; then a conservative token-based match.
+    aliases = ([
+        "Diluted EPS", "Diluted Earnings Per Share", "Earnings Per Share Diluted",
+        "Diluted EPS From Continuing Operations", "Diluted Earnings Per Share From Continuing Operations",
+        "Reported Diluted EPS", "EPS Diluted",
+    ] if basis == "diluted" else [
+        "Basic EPS", "Basic Earnings Per Share", "Earnings Per Share Basic",
+        "Basic EPS From Continuing Operations", "Basic Earnings Per Share From Continuing Operations",
+        "Reported Basic EPS", "EPS Basic",
+    ])
+    lookup = {norm_label(x): x for x in labels}
+    for alias in aliases:
+        actual = alias if alias in df.index else lookup.get(norm_label(alias))
+        if actual is not None:
+            return actual
+
+    for actual in labels:
+        n = norm_label(actual).replace(" ", "")
+        if any(token in n for token in ("growth", "estimate", "revision", "trend", "surprise")):
+            continue
+        has_basis = basis in n
+        has_eps = "eps" in n or "earningspershare" in n
+        if has_basis and has_eps:
+            return actual
+    return None
+
+
+def _find_share_row(df, basis):
+    """Find weighted-average share count for the matching EPS basis."""
+    aliases = DILUTED_SHARE_LABELS if basis == "diluted" else BASIC_SHARE_LABELS
+    if df is None or not isinstance(df, pd.DataFrame) or df.empty:
+        return None
+    lookup = {norm_label(x): x for x in df.index}
+    for alias in aliases:
+        actual = alias if alias in df.index else lookup.get(norm_label(alias))
+        if actual is not None:
+            return actual
+    # Conservative label-shape fallback. Excludes point-in-time issued/outstanding shares.
+    for actual in df.index:
+        n = norm_label(actual).replace(" ", "")
+        if "shares" not in n or any(x in n for x in ("issued", "treasury", "authorized")):
+            continue
+        if basis in n and ("average" in n or "weighted" in n):
+            return actual
+    return None
+
+
+def _eps_field_observation_count(df, field):
+    cols = [c for _, c in dated_columns(df)]
+    if field in (EPS_DERIVED_DILUTED, EPS_DERIVED_BASIC):
+        basis = "diluted" if field == EPS_DERIVED_DILUTED else "basic"
+        shares_field = _find_share_row(df, basis)
+        if shares_field is None:
+            return 0
+        return sum(
+            valid(get_pat(df, c)) and valid(safe_get(df, shares_field, c))
+            and safe_get(df, shares_field, c) > 0
+            for c in cols
+        )
+    return sum(valid(safe_get(df, field, c)) for c in cols)
+
+
+def choose_eps_field(df):
+    """Select diluted/basic EPS; derive from PAT and weighted-average shares only if needed.
+
+    The latest reported period must have a valid value. Explicit per-share statement
+    rows are preferred. The derived fallback uses period-matched weighted-average
+    diluted/basic shares, never the current quote's static sharesOutstanding value.
+    """
+    if df is None or not isinstance(df, pd.DataFrame) or df.empty:
+        return None
+    cols = dated_columns(df)
     if not cols:
         return None
     latest_col = cols[0][1]
 
-    # Growth path: latest value present AND 3+ total valid observations
-    for field in ("Diluted EPS", "Basic EPS"):
-        if valid(safe_get(df, field, latest_col)):
-            total_count = sum(valid(safe_get(df, field, c)) for c in df.columns)
-            if total_count >= 3:
-                return field
+    # Prefer explicit EPS rows: diluted first, then basic.
+    for basis in ("diluted", "basic"):
+        field = _find_eps_row(df, basis)
+        if field is not None and valid(safe_get(df, field, latest_col)):
+            count = _eps_field_observation_count(df, field)
+            if count >= 3:
+                return str(field)
 
-    # Momentum fallback: latest value present AND 2+ total valid observations
-    for field in ("Diluted EPS", "Basic EPS"):
-        if valid(safe_get(df, field, latest_col)):
-            total_count = sum(valid(safe_get(df, field, c)) for c in df.columns)
-            if total_count >= 2:
-                return field
+    # Conservative fallback: PAT divided by matching weighted-average shares.
+    # Require at least three paired observations and a valid latest-period value.
+    for basis, sentinel in (("diluted", EPS_DERIVED_DILUTED), ("basic", EPS_DERIVED_BASIC)):
+        shares_field = _find_share_row(df, basis)
+        pat_latest = get_pat(df, latest_col)
+        shares_latest = safe_get(df, shares_field, latest_col) if shares_field is not None else None
+        if valid(pat_latest) and valid(shares_latest) and shares_latest > 0:
+            if _eps_field_observation_count(df, sentinel) >= 3:
+                return sentinel
 
+    # Preserve the original momentum-only path for a direct EPS row with 2 observations.
+    for basis in ("diluted", "basic"):
+        field = _find_eps_row(df, basis)
+        if field is not None and valid(safe_get(df, field, latest_col)):
+            if _eps_field_observation_count(df, field) >= 2:
+                return str(field)
+
+    # Momentum-only fallback: two paired periods are enough to identify a usable series.
+    for basis, sentinel in (("diluted", EPS_DERIVED_DILUTED), ("basic", EPS_DERIVED_BASIC)):
+        shares_field = _find_share_row(df, basis)
+        pat_latest = get_pat(df, latest_col)
+        shares_latest = safe_get(df, shares_field, latest_col) if shares_field is not None else None
+        if valid(pat_latest) and valid(shares_latest) and shares_latest > 0:
+            if _eps_field_observation_count(df, sentinel) >= 2:
+                return sentinel
     return None
 
 
-def eps_getter(df):
-    """Returns a getter function for the chosen EPS field (Diluted or Basic)."""
-    field = choose_eps_field(df)
+def eps_field_description(field):
+    if field == EPS_DERIVED_DILUTED:
+        return "Derived diluted EPS (PAT / diluted weighted-average shares)"
+    if field == EPS_DERIVED_BASIC:
+        return "Derived basic EPS (PAT / basic weighted-average shares)"
+    return str(field) if field is not None else "Unavailable"
+
+
+def eps_getter(df, field=None):
+    """Return a date-aware getter for explicit or safely derived EPS."""
+    field = choose_eps_field(df) if field is None else field
     if field is None:
         return None
+    if field == EPS_DERIVED_DILUTED:
+        shares_field = _find_share_row(df, "diluted")
+        def getter(f, c):
+            pat = get_pat(f, c)
+            shares = safe_get(f, shares_field, c) if shares_field is not None else None
+            return pat / shares if valid(pat) and valid(shares) and shares > 0 else None
+        return getter
+    if field == EPS_DERIVED_BASIC:
+        shares_field = _find_share_row(df, "basic")
+        def getter(f, c):
+            pat = get_pat(f, c)
+            shares = safe_get(f, shares_field, c) if shares_field is not None else None
+            return pat / shares if valid(pat) and valid(shares) and shares > 0 else None
+        return getter
     return lambda f, c: safe_get(f, field, c)
 
 
@@ -1060,15 +1198,15 @@ def run_layer1(data, ticker, multi):
     eg, el, es = None, "", "EPS history unavailable"
     annual_field = choose_eps_field(data.get("fin"))
     if annual_field:
-        eg, el, es = annual_cagr(data.get("fin"), eps_getter(data.get("fin")))
+        eg, el, es = annual_cagr(data.get("fin"), eps_getter(data.get("fin"), annual_field))
         if eg is not None:
-            eps_basis = f"Annual {annual_field}"
+            eps_basis = f"Annual {eps_field_description(annual_field)}"
     if eg is None:
         q_field = choose_eps_field(data.get("qfin"))
         if q_field:
-            eg, el, es = quarterly_ttm_growth(data.get("qfin"), eps_getter(data.get("qfin")))
+            eg, el, es = quarterly_ttm_growth(data.get("qfin"), eps_getter(data.get("qfin"), q_field))
             if eg is not None:
-                eps_basis = f"Quarterly {q_field} (TTM proxy)"
+                eps_basis = f"Quarterly {eps_field_description(q_field)} (TTM proxy)"
 
     pe, pe_source = get_pe(data, price)
 
@@ -1463,7 +1601,7 @@ def run_cyclical(records):
 def quarterly_series(qfin):
     field = choose_eps_field(qfin)
     if field is not None:
-        getter, basis = (lambda f, c: safe_get(f, field, c)), f"Quarterly {field}"
+        getter, basis = eps_getter(qfin, field), f"Quarterly {eps_field_description(field)}"
     else:
         getter, basis = get_pat, "Quarterly PAT (EPS unavailable)"
     records = []
@@ -2236,6 +2374,17 @@ def analyse_with_funnel(ticker, ownership, pe_diagnostics=None, failure_diagnost
                     "forensic_paired_ebitda_years": acct.get("paired_ebitda_years"),
                     "ranking_coverage_pct": result.get("ranking_coverage"),
                     "composite": result.get("composite"),
+                    "eps_basis": l1.get("eps_basis"),
+                    "eps_source_note": l1.get("eps_source"),
+                    "peg_note": val.get("peg_note"),
+                    "ranking_missing_components": ", ".join(
+                        k for k, v in result.get("components", {}).items() if not valid(v)
+                    ),
+                    "ranking_available_components": ", ".join(
+                        k for k, v in result.get("components", {}).items() if valid(v)
+                    ),
+                    "momentum_score": result.get("mom", {}).get("score"),
+                    "moat_pct": result.get("moat", {}).get("pct"),
                     "failed_hard_filters": ", ".join(l1.get("failed", [])),
                     "ebitda_rows_present": any(
                         norm_label(x) in {norm_label(y) for y in (
@@ -2249,6 +2398,15 @@ def analyse_with_funnel(ticker, ownership, pe_diagnostics=None, failure_diagnost
                             "Normalized EBIT", "Reported EBIT"
                         )}
                         for x in result["data"]["debug"].get("statement_rows", {}).get("fin", [])
+                    ),
+                    "eps_rows_available": " | ".join(
+                        x for x in result["data"]["debug"].get("statement_rows", {}).get("fin", [])
+                        if ("eps" in norm_label(x).replace(" ", "")
+                            or "earnings per share" in norm_label(x))
+                    ),
+                    "weighted_average_share_rows_available": " | ".join(
+                        x for x in result["data"]["debug"].get("statement_rows", {}).get("fin", [])
+                        if "shares" in norm_label(x) and ("average" in norm_label(x) or "weighted" in norm_label(x))
                     ),
                 })
             failure_diagnostics.append(row)
@@ -2694,8 +2852,11 @@ elif page == "Auto Top 10":
                     "debt_equity", "sales_cagr_pct", "pat_cagr_pct", "growth_floor_pct",
                     "eps_growth_pct", "peg", "forensic_complete", "cfo_pat_3y",
                     "cfo_ebitda_3y", "forensic_paired_pat_years", "forensic_paired_ebitda_years",
-                    "ranking_coverage_pct", "failed_hard_filters", "ebitda_rows_present",
-                    "operating_profit_rows_present",
+                    "ranking_coverage_pct", "eps_basis", "eps_source_note", "peg_note",
+                    "ranking_missing_components", "ranking_available_components", "momentum_score",
+                    "moat_pct", "failed_hard_filters", "ebitda_rows_present",
+                    "operating_profit_rows_present", "eps_rows_available",
+                    "weighted_average_share_rows_available",
                 ]
                 audit_cols = [c for c in audit_cols if c in rejected_df.columns]
                 st.dataframe(rejected_df[audit_cols].round(2), hide_index=True, use_container_width=True)
@@ -2804,6 +2965,8 @@ else:
 **11. Tiers.** FULL 12-15%: score 85+, zero flags, moat proxy, PEG at most 1.0, no cyclical peak, complete data. STANDARD 8-10%: score 70+, at most one flag, PEG at most 1.5. HALF 4-6%: everything else that is not WATCH. WATCH 0%: score below 50, PEG above 5, or two or more hard-filter failures.
 
 **12. Ranking and portfolio sizing.** PEG 25%, forensic 20%, earnings momentum 15%, CFO quality 15%, moat consistency 15%, ROE 10%. Each factor is scored 0-100; missing factors are excluded and at least 80% coverage is required. The Top 10 limits the portfolio to five FULL positions (excess FULL names keep their research tier but receive a STANDARD-sized allocation), and caps total exposure at 100%.
+
+**v2.8.3 EPS data handling.** The app prefers reported diluted/basic EPS rows. When Yahoo does not return an explicit EPS row, it derives period EPS from PAT divided by matching weighted-average diluted/basic shares, only when at least three annual (or two momentum) paired observations exist. The audit records which basis was used. This does not change PEG's 25% weight or the 80% coverage requirement.
 
 **v2.8.1 fixes vs v2.8:**
 - CAGR requires latest reported year to be positive (prevents hiding recent losses with older positive history)
