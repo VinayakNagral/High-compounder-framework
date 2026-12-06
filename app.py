@@ -1,10 +1,16 @@
 """
-High Compounder Framework v2.8.1
+High Compounder Framework v2.8.2
 Author: Vinayak Nagral
 
 Streamlit screener for non-financial Indian listed companies. Yahoo Finance data is an
 unofficial, best-effort source; verify every investment-critical number against exchange
 filings and company annual reports before any institutional use.
+
+v2.8.2 changes vs v2.8.1:
+- Added compatibility for Yahoo Finance's November 2026 Morningstar statement-label migration
+- Added aliases for Total Operating Profit/Loss and Reported EBITDA (restores ROCE/forensic inputs)
+- Expanded statement-line aliases and punctuation-insensitive matching
+- Added rejection-stage audit details to Auto Top 10 without changing any filters or weights
 
 v2.8.1 changes vs v2.8:
 - CAGR now requires latest reported year to be positive (prevents hiding recent losses)
@@ -26,6 +32,7 @@ from __future__ import annotations
 
 import html
 import io
+import re
 import time
 from datetime import datetime
 from pathlib import Path
@@ -41,13 +48,13 @@ import yfinance as yf
 # CONFIGURATION
 # ============================================================
 st.set_page_config(
-    page_title="High Compounder Framework v2.8.1",
+    page_title="High Compounder Framework v2.8.2",
     page_icon="📊",
     layout="wide",
     initial_sidebar_state="expanded",
 )
 
-VERSION = "2.8.1"
+VERSION = "2.8.2"
 AUTHOR = "Vinayak Nagral"
 NAVY = "#1B2A4A"
 
@@ -88,12 +95,15 @@ UNIVERSE_CACHE_FILE = Path(__file__).resolve().parent / "last_nifty500.csv"
 SHORT_DEBT_LABELS = [
     "Current Debt", "Short Term Debt", "Short Term Borrowings",
     "Current Portion Of Long Term Debt",
+    "Current Portion Of Long Term Debt And Capital Lease Obligation",
+    "Short Term Debt And Capital Lease Obligation",
 ]
 LONG_DEBT_LABELS = [
     "Long Term Debt", "Long Term Borrowings", "Long Term Debt Non Current",
+    "Long Term Debt And Capital Lease Obligation",
 ]
 ALL_DEBT_LABELS = [
-    "Total Debt", "Total Debt And Lease Obligations",
+    "Total Debt", "Total Debt And Lease Obligations", "Total Debt Including Lease Liabilities",
     "Current Debt And Capital Lease Obligation",
     "Long Term Debt And Capital Lease Obligation",
 ] + SHORT_DEBT_LABELS + LONG_DEBT_LABELS
@@ -180,7 +190,9 @@ def fy_label(dt):
 
 
 def norm_label(x):
-    return " ".join(str(x).lower().replace("&", "and").replace("_", " ").split())
+    """Normalize statement labels across Yahoo's legacy and Morningstar schemas."""
+    text = str(x).casefold().replace("&", "and")
+    return re.sub(r"[^a-z0-9]+", " ", text).strip()
 
 
 def safe_get(df, labels, col=0):
@@ -268,26 +280,46 @@ def latest_column(df):
 # FINANCIAL FIELD GETTERS
 # ============================================================
 def get_revenue(df, col=0):
-    v = safe_get(df, ["Total Revenue", "Operating Revenue", "Revenue", "Net Revenue"], col)
+    v = safe_get(df, [
+        "Total Revenue", "Total Revenues", "Operating Revenue",
+        "Revenue From Operations", "Business Revenue", "Revenue", "Net Revenue",
+    ], col)
     return v if valid(v) and v > 0 else None
 
 
 def get_pat(df, col=0):
-    return safe_get(df, ["Net Income Common Stockholders", "Net Income",
-                         "Net Income Continuous Operations"], col)
+    return safe_get(df, [
+        "Net Income Common Stockholders", "Net Income",
+        "Net Income From Continuing Operations",
+        "Net Income From Continuing Operation Net Minority Interest",
+        "Net Income From Continuing And Discontinued Operation",
+        "Net Income Continuous Operations",
+        "Net Income Available To Common Stockholders",
+        "Net Income Available To Common Shareholders",
+    ], col)
 
 
 def get_ebit(df, col=0):
-    return safe_get(df, ["EBIT", "Operating Income", "Operating Profit", "Normalized EBIT"], col)
+    # Yahoo renamed legacy Operating Income to Total Operating Profit/Loss
+    # in its November 2026 Morningstar statement migration.
+    return safe_get(df, [
+        "EBIT", "Total Operating Profit/Loss", "Operating Income",
+        "Operating Profit", "Normalized EBIT", "Reported EBIT",
+    ], col)
 
 
 def get_ebitda(df, col=0):
-    return safe_get(df, ["EBITDA", "Normalized EBITDA"], col)
+    # Prefer reported EBITDA; normalized EBITDA remains a fallback only.
+    return safe_get(df, [
+        "Reported EBITDA", "EBITDA", "Reported Normalized EBITDA", "Normalized EBITDA",
+    ], col)
 
 
 def get_cogs(df, col=0):
-    v = safe_get(df, ["Cost Of Revenue", "Cost of Goods Sold",
-                      "Cost Of Goods And Services Sold"], col)
+    v = safe_get(df, [
+        "Cost Of Revenue", "Reported Cost Of Revenue", "Reconciled Cost Of Revenue",
+        "Cost of Goods Sold", "Cost Of Goods And Services Sold",
+    ], col)
     return abs(v) if valid(v) else None
 
 
@@ -306,8 +338,13 @@ def get_current_liabilities(df, col=0):
 
 
 def get_cfo(df, col=0):
-    return safe_get(df, ["Operating Cash Flow", "Total Cash From Operating Activities",
-                         "Cash Flow From Continuing Operating Activities"], col)
+    return safe_get(df, [
+        "Operating Cash Flow", "Cash Flow From Operating Activities",
+        "Net Cash Provided By Operating Activities",
+        "Total Cash From Operating Activities",
+        "Cash Flow From Continuing Operating Activities",
+        "Cash From Operating Activities",
+    ], col)
 
 
 def get_fcf(df, col=0):
@@ -326,7 +363,10 @@ def get_fcf(df, col=0):
 
 
 def get_receivables(df, col=0):
-    return safe_get(df, ["Accounts Receivable", "Net Receivables", "Receivables"], col)
+    return safe_get(df, [
+        "Accounts Receivable", "Trade Receivables", "Trade And Other Receivables",
+        "Net Receivables", "Receivables",
+    ], col)
 
 
 def get_inventory(df, col=0):
@@ -334,8 +374,10 @@ def get_inventory(df, col=0):
 
 
 def get_payables(df, col=0):
-    return safe_get(df, ["Accounts Payable", "Payables And Accrued Expenses",
-                         "Current Accounts Payable"], col)
+    return safe_get(df, [
+        "Accounts Payable", "Trade Payables", "Trade And Other Payables",
+        "Payables And Accrued Expenses", "Current Accounts Payable",
+    ], col)
 
 
 def get_interest_expense(df, col=0):
@@ -556,13 +598,19 @@ def fetch_stock(ticker):
 
         debug["data_years"] = {k: (v.shape[1] if v is not None else 0) for k, v in frames.items()}
         debug["data_years"]["price_days"] = len(prices) if prices is not None else 0
+        debug["statement_rows"] = {
+            k: [str(label) for label in v.index]
+            if isinstance(v, pd.DataFrame) and not v.empty else []
+            for k, v in frames.items()
+        }
         debug["quote_fields"] = {
             "currency": info.get("currency"),
             "financialCurrency": info.get("financialCurrency"),
-            "trailingPE": info.get("trailingPE"),
-            "trailingEps": info.get("trailingEps"),
+            "currentPrice": info.get("currentPrice"),
             "marketCap": info.get("marketCap"),
             "sharesOutstanding": info.get("sharesOutstanding"),
+            "trailingPE": info.get("trailingPE"),
+            "trailingEps": info.get("trailingEps"),
             "sector": info.get("sector"),
             "industry": info.get("industry"),
         }
@@ -2161,12 +2209,56 @@ def gen_scorecard(r):
 # ============================================================
 # BATCH SCREENING
 # ============================================================
-def analyse_with_funnel(ticker, ownership, pe_diagnostics=None):
+def analyse_with_funnel(ticker, ownership, pe_diagnostics=None, failure_diagnostics=None):
+    """Run the unchanged hard-filter sequence and optionally record rejection metrics."""
+    def reject(reason, result=None):
+        if failure_diagnostics is not None:
+            row = {"ticker": short_ticker(ticker), "first_failure": reason}
+            if result is not None and not result.get("bank"):
+                l1 = result["l1"]
+                acct = result["acct"]
+                val = result["val"]
+                row.update({
+                    "market_cap_cr": l1.get("mcap_cr"),
+                    "pe": l1.get("pe"),
+                    "roe_pct": l1.get("roe"),
+                    "roce_pct": l1.get("roce"),
+                    "debt_equity": l1.get("de"),
+                    "sales_cagr_pct": l1.get("sales_cagr"),
+                    "pat_cagr_pct": l1.get("pat_cagr"),
+                    "growth_floor_pct": l1.get("growth_floor"),
+                    "eps_growth_pct": l1.get("eps_growth"),
+                    "peg": val.get("peg"),
+                    "forensic_complete": acct.get("complete"),
+                    "cfo_pat_3y": acct.get("recent3_cfo_pat"),
+                    "cfo_ebitda_3y": acct.get("recent3_cfo_ebitda"),
+                    "forensic_paired_pat_years": acct.get("paired_pat_years"),
+                    "forensic_paired_ebitda_years": acct.get("paired_ebitda_years"),
+                    "ranking_coverage_pct": result.get("ranking_coverage"),
+                    "composite": result.get("composite"),
+                    "failed_hard_filters": ", ".join(l1.get("failed", [])),
+                    "ebitda_rows_present": any(
+                        norm_label(x) in {norm_label(y) for y in (
+                            "EBITDA", "Reported EBITDA", "Normalized EBITDA", "Reported Normalized EBITDA"
+                        )}
+                        for x in result["data"]["debug"].get("statement_rows", {}).get("fin", [])
+                    ),
+                    "operating_profit_rows_present": any(
+                        norm_label(x) in {norm_label(y) for y in (
+                            "EBIT", "Total Operating Profit/Loss", "Operating Income", "Operating Profit",
+                            "Normalized EBIT", "Reported EBIT"
+                        )}
+                        for x in result["data"]["debug"].get("statement_rows", {}).get("fin", [])
+                    ),
+                })
+            failure_diagnostics.append(row)
+        return None, reason
+
     r = full_analysis(ticker, ownership)
     if r is None:
-        return None, "fetch_fail"
+        return reject("fetch_fail")
     if r.get("bank"):
-        return None, "financial"
+        return reject("financial", r)
     l1 = r["l1"]
 
     if pe_diagnostics is not None:
@@ -2177,11 +2269,11 @@ def analyse_with_funnel(ticker, ownership, pe_diagnostics=None):
     for key, reason in (("mcap_pass", "mcap"), ("de_pass", "debt"), ("roe_pass", "roe"),
                         ("roce_pass", "roce"), ("growth_pass", "growth")):
         if not l1[key]:
-            return None, reason
+            return reject(reason, r)
     if not r["acct"].get("complete"):
-        return None, "data"
+        return reject("data", r)
     if r["composite"] is None or r["ranking_coverage"] < 80:
-        return None, "ranking_data"
+        return reject("ranking_data", r)
     return r, "pass"
 
 
@@ -2470,6 +2562,8 @@ if page == "Single Stock":
                 st.json(r["data"]["debug"].get("data_years", {}))
                 st.write("**Data sources**")
                 st.json(r["data"]["debug"].get("sources", []))
+                with st.expander("Statement line items received from Yahoo"):
+                    st.json(r["data"]["debug"].get("statement_rows", {}))
                 st.write("**Decision chain**")
                 st.json({
                     "Market cap": l1["mcap_source"], "P/E": l1["pe_source"], "D/E": l1["de_source"],
@@ -2535,6 +2629,7 @@ elif page == "Auto Top 10":
         funnel = {k: 0 for k in ["financial", "mcap", "debt", "roe", "roce", "growth",
                                  "data", "ranking_data", "fetch_fail", "pass"]}
         rows, full = [], {}
+        failure_diagnostics = []
         pe_diagnostics = {
             "checked_nonfinancial": 0,
             "missing_pe": 0,
@@ -2543,7 +2638,7 @@ elif page == "Auto Top 10":
         progress, status = st.progress(0), st.empty()
         for i, t in enumerate(tickers, start=1):
             status.caption(f"Screening {short_ticker(t)} ({i}/{len(tickers)})")
-            r, reason = analyse_with_funnel(t, ownership, pe_diagnostics)
+            r, reason = analyse_with_funnel(t, ownership, pe_diagnostics, failure_diagnostics)
             funnel[reason] += 1
             if r is not None:
                 row = result_row(r)
@@ -2587,8 +2682,48 @@ elif page == "Auto Top 10":
         if len(tickers) < 500:
             st.warning("Partial-universe run: this is a test subset, not a complete Nifty 500 result.")
 
+        if failure_diagnostics:
+            rejected_df = pd.DataFrame(failure_diagnostics)
+            with st.expander("First-failure audit: rejected companies and underlying metrics", expanded=not rows):
+                st.caption(
+                    "Each company is assigned to its first failing stage in the original filter order. "
+                    "This is diagnostic output only; thresholds, scoring weights and ranking rules are unchanged."
+                )
+                audit_cols = [
+                    "ticker", "first_failure", "market_cap_cr", "pe", "roe_pct", "roce_pct",
+                    "debt_equity", "sales_cagr_pct", "pat_cagr_pct", "growth_floor_pct",
+                    "eps_growth_pct", "peg", "forensic_complete", "cfo_pat_3y",
+                    "cfo_ebitda_3y", "forensic_paired_pat_years", "forensic_paired_ebitda_years",
+                    "ranking_coverage_pct", "failed_hard_filters", "ebitda_rows_present",
+                    "operating_profit_rows_present",
+                ]
+                audit_cols = [c for c in audit_cols if c in rejected_df.columns]
+                st.dataframe(rejected_df[audit_cols].round(2), hide_index=True, use_container_width=True)
+                st.download_button(
+                    "Download rejection audit (CSV)", rejected_df[audit_cols].to_csv(index=False),
+                    file_name=f"high_compounder_v{VERSION}_rejection_audit_{datetime.now():%d%b%Y}.csv",
+                    mime="text/csv",
+                )
+
         if not rows:
+            primary_reason = max(funnel, key=funnel.get)
+            reason_labels = {
+                "financial": "financial-company classification",
+                "mcap": "market-cap validation",
+                "debt": "debt/equity data or threshold",
+                "roe": "ROE data or threshold",
+                "roce": "ROCE data or threshold",
+                "growth": "sales/PAT growth data or threshold",
+                "data": "three-year forensic data completeness",
+                "ranking_data": "80% ranking-data coverage",
+                "fetch_fail": "Yahoo data-fetch failures",
+                "pass": "passed all filters",
+            }
             st.error("No companies passed all filters.")
+            st.warning(
+                f"Most common first rejection: {reason_labels.get(primary_reason, primary_reason)} "
+                f"({funnel[primary_reason]} companies). Open the First-failure audit above to inspect the actual metrics."
+            )
             st.stop()
 
         df = pd.DataFrame(rows)
@@ -2677,6 +2812,8 @@ else:
 - FCF yield near-zero (±0.5%) flagged as warn instead of pass (ACUTAAS fix)
 - Shortlist shows CFO/EBITDA columns alongside CFO/PAT
 - >200% CAGR flagged as low-base distortion warning (EMMVEE fix)
+
+**Data-source note.** Yahoo migrated its financial statements to a Morningstar-based dataset in November 2026. This version accepts both legacy and newer labels, but the provider's methodology and reported figures may differ from the old dataset. Verify all key figures against filings.
 
 **Limitations.** Yahoo Finance access through yfinance is unofficial, can be rate-limited or changed, and data can be wrong, restated or missing. This app is not an institutional data terminal. Verify every key figure in exchange filings/annual reports. Thresholds are mostly absolute, not sector-relative; portfolio liquidity, volatility, correlation, drawdown and factor exposures are not modelled. No empirical backtest or live track record is supplied. Management quality, related-party transactions and sell decisions require separate analyst work.
     """)
