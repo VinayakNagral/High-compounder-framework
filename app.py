@@ -1,3 +1,7 @@
+
+
+
+
 """
 High Compounder Framework v2.8.3
 Author: Vinayak Nagral
@@ -2981,3 +2985,7 @@ else:
 **Limitations.** Yahoo Finance access through yfinance is unofficial, can be rate-limited or changed, and data can be wrong, restated or missing. This app is not an institutional data terminal. Verify every key figure in exchange filings/annual reports. Thresholds are mostly absolute, not sector-relative; portfolio liquidity, volatility, correlation, drawdown and factor exposures are not modelled. No empirical backtest or live track record is supplied. Management quality, related-party transactions and sell decisions require separate analyst work.
     """)
     st.caption(f"{AUTHOR} | High Compounder Framework v{VERSION} | Not investment advice")
+
+
+
+
